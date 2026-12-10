@@ -1,0 +1,70 @@
+name: Cleanup generated Actions storage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/cleanup-generated-storage.yml"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Wait for other repository workflows to finish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 1200))
+          while (( SECONDS < deadline )); do
+            active=$(gh api "repos/$GH_REPO/actions/runs?per_page=100" --jq "[.workflow_runs[] | select(.id != ($GH_RUN_ID|tonumber)) | select(.status == \"queued\" or .status == \"in_progress\")] | length")
+            if [[ "$active" == "0" ]]; then
+              echo "No other queued or running workflows remain."
+              exit 0
+            fi
+            echo "$active other workflow(s) are still active; waiting 15 seconds."
+            sleep 15
+          done
+          echo "Wait window ended; proceeding with cleanup."
+      - name: Delete generated workflow artifacts and Actions caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deleted_artifacts=0
+          deleted_caches=0
+
+          # Re-read page 1 after each batch because deletion shifts pagination.
+          while true; do
+            ids=$(gh api "repos/$GH_REPO/actions/artifacts?per_page=100&page=1" --jq '.artifacts[].id')
+            [[ -z "$ids" ]] && break
+            while IFS= read -r id; do
+              [[ -z "$id" ]] && continue
+              gh api --silent --method DELETE "repos/$GH_REPO/actions/artifacts/$id"
+              deleted_artifacts=$((deleted_artifacts + 1))
+            done <<< "$ids"
+          done
+
+          while true; do
+            ids=$(gh api "repos/$GH_REPO/actions/caches?per_page=100&page=1" --jq '.actions_caches[].id')
+            [[ -z "$ids" ]] && break
+            while IFS= read -r id; do
+              [[ -z "$id" ]] && continue
+              gh api --silent --method DELETE "repos/$GH_REPO/actions/caches/$id"
+              deleted_caches=$((deleted_caches + 1))
+            done <<< "$ids"
+          done
+
+          echo "Deleted workflow artifacts: $deleted_artifacts"
+          echo "Deleted Actions caches: $deleted_caches"
